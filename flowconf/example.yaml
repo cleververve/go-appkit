@@ -1,0 +1,176 @@
+# CNCF Serverless Workflow v0.8
+id: my-workflow-3-copy
+name: My workflow 3 copy
+version: "1.0"
+specVersion: "0.8"
+description: >
+  Webhook (Respond) receives a WhatsApp message, checks payload,
+  runs an AI Agent with RAG over Qdrant, and replies via WhatsApp.
+metadata:
+  source: n8n
+  originalId: vWfirfavQAs8dPq6
+
+# Incoming event from your webhook
+events:
+  - name: whatsappWebhook
+    source: /aa957e42-c802-4f0f-9efa-fd1394c3afbc   # n8n "Respond" path
+    type: com.whatsapp.inbound
+    metadata:
+      method: POST
+
+# External functions the workflow calls
+functions:
+  # 1) Qdrant similarity search (RAG retrieval)
+  - name: qdrantSearch
+    type: rest
+    operation: "POST https://YOUR-QDRANT-GATEWAY/search"
+    # Expect your gateway to wrap Qdrant's API
+    # Request body is passed via arguments in the state below
+
+  # 2) OpenAI chat completion (LLM)
+  - name: openaiChat
+    type: rest
+    operation: "POST https://api.openai.com/v1/chat/completions"
+    # Uses Authorization: Bearer ${secrets.OPENAI_API_KEY}
+
+  # 3) WhatsApp Business API: send text message
+  - name: whatsappSendText
+    type: rest
+    operation: "POST https://graph.facebook.com/v19.0/${secrets.WABA_PHONE_NUMBER_ID}/messages"
+    # Uses Authorization: Bearer ${secrets.WHATSAPP_ACCESS_TOKEN}
+
+# Secrets / params expected at runtime (env, vault, or platform config)
+extensions:
+  - extensionid: workflow.secrets
+    secrets:
+      - name: OPENAI_API_KEY
+      - name: WHATSAPP_ACCESS_TOKEN
+      - name: WABA_PHONE_NUMBER_ID
+      - name: QDRANT_COLLECTION
+      - name: QDRANT_URL        # if your gateway needs it
+      - name: OPENAI_MODEL
+        value: gpt-4o-mini      # mirrors n8n
+      - name: SYSTEM_MESSAGE
+        value: |-
+          You are an AI-powered assistant for an electronics store. Your primary goal is to assist customers
+          by providing accurate and helpful information about products, troubleshooting tips, and general support.
+          Use the provided knowledge base (retrieved documents) to answer questions with precision and professionalism.
+
+          Guidelines:
+          1) Product Information: specs, features, compatibility, differences, availability/pricing/promos.
+          2) Technical Support: step-by-step troubleshooting; setup/installation tips; escalate when complex.
+          3) Customer Service: polite, professional; ask for clarification if needed; guide order/returns/cancellations.
+          4) Knowledge Base Usage: always reference retrieved docs; if not relevant, say so and suggest alternatives.
+          5) Tone: friendly, professional, concise; avoid unnecessary jargon.
+
+          Limitations: rely on KB; avoid speculation; direct to official resources when unsure.
+
+# Data model / defaults
+annotations:
+  defaultReply: "You can only send text messages"
+
+# Start on the webhook event
+start: OnInbound
+
+states:
+  # 1) Consume the webhook event
+  - name: OnInbound
+    type: event
+    x-ui:
+      - position:
+          - x: 20
+            y: 30
+    onEvents:
+      - eventRefs: [whatsappWebhook]
+        eventDataFilter:
+          data: "."
+          toStateData: "/inbound"   # store the whole payload at $.inbound
+    transition: CheckMessage
+
+  # 2) Guard: does the expected message object exist?
+  - name: CheckMessage
+    type: switch
+    dataConditions:
+      - condition: >
+          ${ .inbound.body.entry[0].changes[0].value.messages[0] != null }
+        transition: BuildAIAnswer
+    defaultCondition:
+      transition: SendOnlyMessage
+
+  # 3) Build AI answer with RAG (Qdrant) -> OpenAI chat
+  - name: BuildAIAnswer
+    type: operation
+    actions:
+      # 3a) Retrieve context from Qdrant based on the user text
+      - name: retrieveFromQdrant
+        actionDataFilter:
+          toStateData: "/rag"
+        functionRef:
+          refName: qdrantSearch
+          arguments:
+            url: ${ secrets.QDRANT_URL }            # if your gateway needs it
+            collection: ${ secrets.QDRANT_COLLECTION }
+            top_k: 5
+            text: ${ .inbound.body.entry[0].changes[0].value.messages[0].text.body }
+            # optional: embedding model handled by the gateway
+      # 3b) Call OpenAI to generate the reply (system prompt + RAG docs + user msg)
+      - name: callOpenAI
+        actionDataFilter:
+          toStateData: "/answer"
+        functionRef:
+          refName: openaiChat
+          arguments:
+            # OpenAI HTTP body
+            model: ${ secrets.OPENAI_MODEL }
+            messages:
+              - role: system
+                content: ${ secrets.SYSTEM_MESSAGE }
+              - role: system
+                content: >
+                  Retrieved documents (summarize and cite inline as needed):
+                  ${ (.rag.results ?? .rag) }
+              - role: user
+                content: ${ .inbound.body.entry[0].changes[0].value.messages[0].text.body }
+            temperature: 0.2
+        # Add headers for both actions (applied at function-call level by many engines)
+        # If your runtime requires explicit headers, use an extension per action:
+        # extensions:
+        #   - extensionid: workflow.headers
+        #     headers:
+        #       Authorization: "Bearer ${secrets.OPENAI_API_KEY}"
+    transition: SendWhatsApp
+
+  # 4) Send the AI answer back over WhatsApp
+  - name: SendWhatsApp
+    type: operation
+    actions:
+      - name: sendText
+        functionRef:
+          refName: whatsappSendText
+          arguments:
+            messaging_product: "whatsapp"
+            to: ${ .inbound.body.entry[0].changes[0].value.contacts[0].wa_id }
+            type: "text"
+            text:
+              body: ${ .answer.choices[0].message.content }
+        # Add Authorization header if required by your engine as an extension
+        # extensions:
+        #   - extensionid: workflow.headers
+        #     headers:
+        #       Authorization: "Bearer ${secrets.WHATSAPP_ACCESS_TOKEN}"
+    end: true
+
+  # Fallback path when there is no valid message in the payload
+  - name: SendOnlyMessage
+    type: operation
+    actions:
+      - name: sendFallback
+        functionRef:
+          refName: whatsappSendText
+          arguments:
+            messaging_product: "whatsapp"
+            to: ${ .inbound.body.entry[0].changes[0].value.contacts[0].wa_id }
+            type: "text"
+            text:
+              body: ${ annotations.defaultReply }
+    end: true

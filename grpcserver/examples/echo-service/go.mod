@@ -2,7 +2,9 @@ module github.com/acronis/go-appkit/grpcserver/examples/echo-service
 
 replace github.com/acronis/go-appkit v1.18.0 => ../../..
 
-go 1.20
+go 1.22
+
+toolchain go1.23.7
 
 require (
 	github.com/acronis/go-appkit v1.18.0

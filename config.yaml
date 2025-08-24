@@ -1,0 +1,19 @@
+server:
+  address: ":8888"
+  timeouts:
+    write: 1m
+    read: 15s
+    readHeader: 10s
+    idle: 1m
+    shutdown: 5s
+  limits:
+    maxBodySize: 1M
+  log:
+    requestStart: true
+profServer:
+  enabled: true
+  address: ":8889"
+log:
+  level: info
+  format: json
+  output: stdout
